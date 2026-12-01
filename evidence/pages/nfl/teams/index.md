@@ -60,7 +60,7 @@ sidebar_position: 2
   <Column id=seed/>
   <Column id=" " contentType=image height=25px/>
   <Column id=team/>
-  <Column id=record title = "Record (W-L)"/>
+  <Column id=record title = "Record (W-L-T)"/>
   <Column id=elo_rating/>
   <Column id=avg_wins title="Avg. Wins"/>
   <Column id=wins_array contentType=sparkarea title="Win Range" sparkX=wins sparkY=odds sparkWidth=50 />

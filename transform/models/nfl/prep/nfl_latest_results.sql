@@ -11,8 +11,11 @@ with
             case
                 when s.vistm = r.winner then r.winner_pts else r.loser_pts
             end as visiting_team_score,
-            r.winner as winning_team,
-            r.loser as losing_team,
+            -- the feed still names a "winner" on a tie (e.g. 2026 wk5 NYG @ WSH 27-27),
+            -- so null it out; a null winning_team means the game ended tied
+            case when r.tie_flag = 0 then r.winner end as winning_team,
+            case when r.tie_flag = 0 then r.loser end as losing_team,
+            r.tie_flag = 1 as is_tie,
             {{ var("include_actuals") }} as include_actuals,
             s.neutral as neutral_site,
             r.winner_pts - r.loser_pts as margin
