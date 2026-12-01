@@ -31,7 +31,8 @@ with
 select
     c.team,
     c.conf,
-    a.wins::int || ' - ' || a.losses::int as record,
+    a.wins::int || ' - ' || a.losses::int
+    || case when a.ties > 0 then ' - ' || a.ties::int else '' end as record,
     c.avg_wins,
     c.vegas_wins,
     r.elo_rating,

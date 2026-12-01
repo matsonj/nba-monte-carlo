@@ -3,30 +3,49 @@ import polars as pl
 from typing import List, Tuple
 
 
+def _win_credit(team_col: str) -> pl.Expr:
+    """1 for a win, 0.5 for a tie (null winning_team), 0 for a loss.
+
+    NFL win percentage counts a tie as half a win and half a loss, and every
+    percentage-based tiebreaker (h2h, division, conference, common games,
+    strength of schedule) inherits that, so 'won' carries the half credit.
+    """
+    return (
+        pl.when(pl.col("winning_team").is_null()).then(0.5)
+        .when(pl.col("winning_team") == pl.col(team_col)).then(1.0)
+        .otherwise(0.0)
+    )
+
+
 def _build_long_games(simulator: pl.DataFrame) -> pl.DataFrame:
-    """Return long perspective: one row per team-game with opponent and win flag."""
+    """Return long perspective: one row per team-game with opponent and win credit."""
     return pl.concat([
         simulator.select([
             "scenario_id",
             pl.col("home_team").alias("team"),
             pl.col("visiting_team").alias("opponent"),
-            pl.when(pl.col("winning_team") == pl.col("home_team")).then(1).otherwise(0).alias("won"),
+            _win_credit("home_team").alias("won"),
         ]),
         simulator.select([
             "scenario_id",
             pl.col("visiting_team").alias("team"),
             pl.col("home_team").alias("opponent"),
-            pl.when(pl.col("winning_team") == pl.col("visiting_team")).then(1).otherwise(0).alias("won"),
+            _win_credit("visiting_team").alias("won"),
         ]),
     ])
 
 
 def _team_records(long_games: pl.DataFrame) -> pl.DataFrame:
+    # 'wins' is win credit (wins + 0.5 * ties) and drives all ranking; with every
+    # team playing the same schedule length it orders identically to win pct.
+    # 'true_wins' / 'ties' are the actual counts reported in the output.
     return long_games.group_by(["scenario_id", "team"]).agg([
         pl.sum("won").alias("wins"),
-        pl.count().alias("games"),
+        (pl.col("won") == 1.0).sum().alias("true_wins"),
+        (pl.col("won") == 0.5).sum().alias("ties"),
+        pl.len().alias("games"),
     ]).with_columns([
-        (pl.col("games") - pl.col("wins")).alias("losses")
+        (pl.col("games") - pl.col("true_wins") - pl.col("ties")).alias("losses")
     ])
 
 
@@ -60,9 +79,11 @@ def _h2h_summary(simulator: pl.DataFrame) -> pl.DataFrame:
     pairs = simulator.with_columns([
         pl.min_horizontal(pl.col("home_team"), pl.col("visiting_team")).alias("team1"),
         pl.max_horizontal(pl.col("home_team"), pl.col("visiting_team")).alias("team2"),
-        pl.when(pl.col("winning_team") == pl.min_horizontal(pl.col("home_team"), pl.col("visiting_team"))).then(1).otherwise(0).alias("team1_won"),
-        pl.when(pl.col("winning_team") == pl.max_horizontal(pl.col("home_team"), pl.col("visiting_team"))).then(1).otherwise(0).alias("team2_won"),
+    ]).with_columns([
+        _win_credit("team1").alias("team1_won"),
+        _win_credit("team2").alias("team2_won"),
     ])
+    # team1_wins + team2_wins == games played, since a tie gives each side 0.5
     return pairs.group_by(["scenario_id", "team1", "team2"]).agg([
         pl.sum("team1_won").alias("team1_wins"),
         pl.sum("team2_won").alias("team2_wins"),
@@ -457,10 +478,12 @@ def model(dbt, sess):
             .otherwise(pl.lit("team name")).alias("tiebreaker_used")
         ])
 
+        # ranking used win credit; report actual wins (a tie is not a win) plus ties
+        out_cols = ["scenario_id", "team", "conference", pl.col("true_wins").alias("wins"), "ties", "rank", "tiebreaker_used"]
         final = pl.concat([
-            conf_tb.select(["scenario_id", "team", "conference", "wins", "rank", "tiebreaker_used"]),
-            wc_tb.select(["scenario_id", "team", "conference", "wins", "rank", "tiebreaker_used"]),
-            non_playoff.select(["scenario_id", "team", "conference", "wins", "rank", "tiebreaker_used"]),
+            conf_tb.select(out_cols),
+            wc_tb.select(out_cols),
+            non_playoff.select(out_cols),
         ]).sort(["scenario_id", "conference", "rank"]).with_columns([
             pl.col("team").cast(pl.String),
             pl.col("conference").cast(pl.String),

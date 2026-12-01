@@ -21,6 +21,7 @@ with
             team as winning_team,
             conference as conf,
             wins,
+            ties,
             rank as season_rank,
             tiebreaker_used
         from {{ ref("nfl_tiebreakers_optimized") }}
