@@ -9,3 +9,7 @@ default:
       type: duckdb
       threads: 1
       path: "../data/data_catalog/mdsbox.duckdb"
+      # Evidence's bundled DuckDB reads only storage versions 64-67, so write the
+      # file in the v1.1 format instead of DuckDB 2.x's default (999).
+      config_options:
+        storage_compatibility_version: v1.1.0
