@@ -1,7 +1,5 @@
-import pandas as pd
-import polars as pl
 import numpy as np
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple
 
 # THIS MODEL IMPLEMENTS THE NBA TIEBREAKERS FOR TIES FOR PLAYOFF SEEDING
 # THE RULES ARE AS FOLLOWS:
@@ -32,106 +30,6 @@ from typing import List, Dict, Tuple, Optional
 # (6) Better net result of total points scored less total points allowed against all
 # opponents (“point differential”)
 
-def calculate_head_to_head(team1: str, team2: str, results: pl.DataFrame, team_map: Dict[str, str]) -> Tuple[float, float]:
-    """Calculate head-to-head record between two teams."""
-    # Convert team abbreviations to full names
-    team1_full = team_map[team1]
-    team2_full = team_map[team2]
-    
-    # Filter games where both teams played
-    h2h_games = results.filter(
-        ((pl.col('VisTm') == team1_full) & (pl.col('HomeTm') == team2_full)) |
-        ((pl.col('VisTm') == team2_full) & (pl.col('HomeTm') == team1_full))
-    )
-    
-    team1_wins = h2h_games.filter(pl.col('winner') == team1_full).height
-    team2_wins = h2h_games.filter(pl.col('winner') == team2_full).height
-    
-    return team1_wins, team2_wins
-
-def calculate_division_record(team: str, division: str, results: pl.DataFrame, teams: pl.DataFrame, team_map: Dict[str, str]) -> Tuple[int, int]:
-    """Calculate a team's record against teams in their division."""
-    # Get all teams in the same division
-    division_teams = teams.filter(pl.col('division') == division)['team'].to_list()
-    if team in division_teams:
-        division_teams.remove(team)  # Remove the team itself
-    
-    # Convert to full names
-    team_full = team_map[team]
-    division_teams_full = [team_map[t] for t in division_teams]
-    
-    # Filter games against division opponents
-    div_games = results.filter(
-        ((pl.col('VisTm') == team_full) & (pl.col('HomeTm').is_in(division_teams_full))) |
-        ((pl.col('HomeTm') == team_full) & (pl.col('VisTm').is_in(division_teams_full)))
-    )
-    
-    wins = div_games.filter(pl.col('winner') == team_full).height
-    losses = div_games.filter(pl.col('winner') != team_full).height
-    
-    return wins, losses
-
-def calculate_conference_record(team: str, conference: str, results: pl.DataFrame, teams: pl.DataFrame, team_map: Dict[str, str]) -> Tuple[int, int]:
-    """Calculate a team's record against teams in their conference."""
-    # Get all teams in the same conference
-    conf_teams = teams.filter(pl.col('conf') == conference)['team'].to_list()
-    if team in conf_teams:
-        conf_teams.remove(team)  # Remove the team itself
-    
-    # Convert to full names
-    team_full = team_map[team]
-    conf_teams_full = [team_map[t] for t in conf_teams]
-    
-    # Filter games against conference opponents
-    conf_games = results.filter(
-        ((pl.col('VisTm') == team_full) & (pl.col('HomeTm').is_in(conf_teams_full))) |
-        ((pl.col('HomeTm') == team_full) & (pl.col('VisTm').is_in(conf_teams_full)))
-    )
-    
-    wins = conf_games.filter(pl.col('winner') == team_full).height
-    losses = conf_games.filter(pl.col('winner') != team_full).height
-    
-    return wins, losses
-
-def calculate_top_10_record(team: str, top_10_teams: List[str], results: pl.DataFrame, team_map: Dict[str, str]) -> Tuple[int, int]:
-    """Calculate a team's record against top 10 teams."""
-    # Convert to full names
-    team_full = team_map[team]
-    top_10_teams_full = [team_map[t] for t in top_10_teams]
-    
-    # Filter games against top 10 teams
-    top_10_games = results.filter(
-        ((pl.col('VisTm') == team_full) & (pl.col('HomeTm').is_in(top_10_teams_full))) |
-        ((pl.col('HomeTm') == team_full) & (pl.col('VisTm').is_in(top_10_teams_full)))
-    )
-    
-    wins = top_10_games.filter(pl.col('winner') == team_full).height
-    losses = top_10_games.filter(pl.col('winner') != team_full).height
-    
-    return wins, losses
-
-def calculate_point_differential(team: str, results: pl.DataFrame, team_map: Dict[str, str]) -> int:
-    """Calculate a team's point differential for all games."""
-    team_full = team_map[team]
-    
-    # Games where team was home
-    home_games = results.filter(pl.col('HomeTm') == team_full)
-    home_diff = home_games.with_columns(
-        diff=pl.when(pl.col('winner') == team_full)
-        .then(pl.col('winner_pts') - pl.col('loser_pts'))
-        .otherwise(pl.col('loser_pts') - pl.col('winner_pts'))
-    )['diff'].sum()
-    
-    # Games where team was visitor
-    away_games = results.filter(pl.col('VisTm') == team_full)
-    away_diff = away_games.with_columns(
-        diff=pl.when(pl.col('winner') == team_full)
-        .then(pl.col('winner_pts') - pl.col('loser_pts'))
-        .otherwise(pl.col('loser_pts') - pl.col('winner_pts'))
-    )['diff'].sum()
-    
-    return home_diff + away_diff
-
 # --- Tiebreaker Logic ---
 
 def _calculate_win_percentage(wins: int, losses: int) -> float:
@@ -152,24 +50,43 @@ def _get_record_against_teams(team: str, opponent_list: List[str], all_h2h_recor
         losses += l
     return wins, losses
 
+
+# NOTE ON PERFORMANCE: team attributes (conf/division) are passed around as a plain
+# dict (`team_info`) and division leadership is passed in as a set (`division_leaders`).
+# `model()` does not call these rule functions once per scenario: it finds every tied group
+# with numpy and calls them once per *distinct* tied group (see `model`).
+
+class _NeedsPlayoffEligible(Exception):
+    """Raised when a tie can only be broken by the 'record vs playoff-eligible teams' rules."""
+
+class _EligibleProbe:
+    """Stands in for a playoff-eligible list while a tied group is resolved once for all scenarios.
+
+    The rule functions only ever iterate over the eligible lists, and only when a tie survives
+    down to the playoff-eligible rules. Iterating this probe raises, which tells `model` that the
+    group's result depends on the scenario's eligible teams and must be resolved per eligible set.
+    """
+    def __iter__(self):
+        raise _NeedsPlayoffEligible()
+
+def _sql_str_list(values) -> str:
+    """Render a Python list of strings (or None) as a DuckDB VARCHAR[] literal."""
+    items = ", ".join("NULL" if v is None else "'" + str(v).replace("'", "''") + "'" for v in values)
+    return f"([{items}]::VARCHAR[])"
+
 def break_two_way_tie(team1: str, team2: str,
                       all_h2h_records: Dict[Tuple[str, str], Tuple[int, int]],
                       all_div_records: Dict[str, Tuple[int, int]],
                       all_conf_records: Dict[str, Tuple[int, int]],
                       all_point_diffs: Dict[str, int],
-                      teams: pl.DataFrame,
+                      team_info: Dict[str, dict],
                       playoff_eligible_east: List[str],
                       playoff_eligible_west: List[str]) -> Tuple[str, str]:
     """Apply NBA tiebreaker rules for two teams. Returns (winner, tiebreaker_used)."""
-    
-    # Cache team info to avoid repeated lookups
-    team1_info = teams.filter(pl.col('team') == team1).row(index=0, named=True)
-    team2_info = teams.filter(pl.col('team') == team2).row(index=0, named=True)
-    if not team1_info or not team2_info:
-        # Handle cases where team info might be missing (shouldn't happen with good data)
-        # Defaulting to team1, but logging or raising an error might be better
-        print(f"Warning: Missing team info for {team1} or {team2}")
-        return team1, "error_missing_team_info" 
+
+    # Raises KeyError for an unknown team (the caller skips the scenario, as before)
+    team1_info = team_info[team1]
+    team2_info = team_info[team2]
 
     # (-) Overall winning percentage is assumed to be equal for tied teams
 
@@ -184,8 +101,7 @@ def break_two_way_tie(team1: str, team2: str,
     # Note: Requires knowing which teams *won* their division overall, not just their record.
     # This information isn't directly available in the inputs. Assuming this check is implicitly handled
     # by overall record or needs external data. Skipping for now as it cannot be calculated.
-    # print("Warning: Tiebreaker step (2) Division Leader not implemented due to missing data.")
-    
+
     # (3) Division won-lost percentage (only if teams are in same division)
     if team1_info['division'] == team2_info['division']:
         t1_div_wins, t1_div_losses = all_div_records.get(team1, (0, 0))
@@ -196,7 +112,7 @@ def break_two_way_tie(team1: str, team2: str,
             return team1, "division_record_pct"
         if t2_div_pct > t1_div_pct:
             return team2, "division_record_pct"
-            
+
     # (4) Conference won-lost percentage
     t1_conf_wins, t1_conf_losses = all_conf_records.get(team1, (0, 0))
     t2_conf_wins, t2_conf_losses = all_conf_records.get(team2, (0, 0))
@@ -234,8 +150,7 @@ def break_two_way_tie(team1: str, team2: str,
     team2_diff = all_point_diffs.get(team2, -float('inf'))
     if team1_diff > team2_diff:
         return team1, "point_differential"
-    # If point differentials are also equal (highly unlikely), default to team1 or random choice
-    # Returning team2 here follows the original code's final else clause implicitly
+    # If point differentials are also equal (highly unlikely), default to team2
     return team2, "point_differential"
 
 # --- New/Modified Helpers for Multi-Way ---
@@ -260,49 +175,16 @@ def _get_vs_playoff_eligible_pct(team: str, own_conf_eligible: List[str], all_h2
     wins, losses = _get_record_against_teams(team, own_conf_eligible, all_h2h_records)
     return _calculate_win_percentage(wins, losses)
 
-# Hypothetical function - requires external data/logic
-def _is_division_leader(team: str, teams_table: pl.DataFrame, all_div_records: Dict[str, Tuple[int, int]], scenario_standings: pl.DataFrame) -> bool:
-    """Checks if team is the undisputed leader (most wins, no ties) in their division for the given scenario."""
-    try:
-        # Find the team's division and wins in this scenario
-        team_info = scenario_standings.filter(pl.col('team') == team)
-        if team_info.is_empty():
-            return False # Team not found in standings?
-        
-        team_division = team_info.select('division').item()
-        team_wins = team_info.select('wins').item()
-
-        # Get all teams in the same division from the scenario standings
-        division_standings = scenario_standings.filter(pl.col('division') == team_division)
-
-        # Find the maximum wins in that division
-        max_wins_in_division = division_standings.select(pl.max('wins')).item()
-
-        # Check if the team's wins match the maximum
-        if team_wins != max_wins_in_division:
-            return False # Not the leader
-        
-        # Check if *only one* team achieved the maximum wins
-        num_teams_with_max_wins = division_standings.filter(pl.col('wins') == max_wins_in_division).height
-        
-        # Return True only if the team has max wins and is the *only* one with max wins
-        return num_teams_with_max_wins == 1
-    
-    except Exception as e:
-        # Log error or handle appropriately
-        print(f"Error in _is_division_leader for team {team}: {e}")
-        return False # Default to False on error
-
 # --- Main Multi-Way Tiebreaker Function (Refactored) ---
 def break_multi_way_tie(tied_teams: List[str],
                         all_h2h_records: Dict[Tuple[str, str], Tuple[int, int]],
                         all_div_records: Dict[str, Tuple[int, int]],
                         all_conf_records: Dict[str, Tuple[int, int]],
                         all_point_diffs: Dict[str, int],
-                        teams: pl.DataFrame, # Used for team info (conf, div)
+                        team_info: Dict[str, dict], # Used for team info (conf, div)
                         playoff_eligible_east: List[str],
                         playoff_eligible_west: List[str],
-                        scenario_standings: pl.DataFrame) -> List[Tuple[str, str]]:
+                        division_leaders: set) -> List[Tuple[str, str]]:
     """Apply NBA tiebreaker rules for three or more teams recursively."""
 
     # --- Base Cases ---
@@ -314,20 +196,20 @@ def break_multi_way_tie(tied_teams: List[str],
     if num_tied == 2:
         # Use the dedicated two-way tiebreaker
         winner, tiebreaker = break_two_way_tie(tied_teams[0], tied_teams[1], all_h2h_records, all_div_records,
-                                             all_conf_records, all_point_diffs, teams,
+                                             all_conf_records, all_point_diffs, team_info,
                                              playoff_eligible_east, playoff_eligible_west)
         loser = tied_teams[1] if winner == tied_teams[0] else tied_teams[0]
         return [(winner, tiebreaker), (loser, tiebreaker)]
 
     # --- Recursive Multi-Way Tiebreaker Logic ---
-    
+
     ranked_list: List[Tuple[str, str]] = []
     remaining_to_rank = list(tied_teams) # Start with all teams needing ranking
 
     # Helper to apply a sorting key and recursively rank subgroups
     def apply_tiebreaker(key_func, tiebreaker_name, higher_is_better=True) -> bool:
         nonlocal remaining_to_rank, ranked_list
-        
+
         if not remaining_to_rank: return True # All teams ranked
 
         # Sort remaining teams based on the current criterion
@@ -345,7 +227,6 @@ def break_multi_way_tie(tied_teams: List[str],
             for i in range(1, len(sorted_group)):
                 team = sorted_group[i]
                 score = key_func(team)
-                # Use tolerance for float comparison if needed, though unlikely here
                 if score == current_score:
                     current_group.append(team)
                 else:
@@ -357,7 +238,6 @@ def break_multi_way_tie(tied_teams: List[str],
         # Check if this tiebreaker resolved anything
         if len(grouped_by_score) > 1: # Did it create multiple rank levels?
              newly_ranked = []
-             next_remaining = []
              for group in grouped_by_score:
                  if len(group) == 1:
                      # This team is definitively ranked by this criterion
@@ -366,11 +246,11 @@ def break_multi_way_tie(tied_teams: List[str],
                      # This subgroup remains tied, needs further breaking (recursive call)
                      # Pass the subgroup back through the *entire* tiebreaker process
                      recursive_ranks = break_multi_way_tie(group, all_h2h_records, all_div_records,
-                                                           all_conf_records, all_point_diffs, teams,
-                                                           playoff_eligible_east, playoff_eligible_west, 
-                                                           scenario_standings)
+                                                           all_conf_records, all_point_diffs, team_info,
+                                                           playoff_eligible_east, playoff_eligible_west,
+                                                           division_leaders)
                      newly_ranked.extend(recursive_ranks)
-             
+
              ranked_list.extend(newly_ranked)
              remaining_to_rank = [] # All teams processed in this path
              return True # Tiebreaker applied and resolved fully (recursively)
@@ -381,18 +261,16 @@ def break_multi_way_tie(tied_teams: List[str],
     # --- Apply Rules Sequentially ---
 
     # (1) Division leader wins tie from team not leading a division
-    # Pass scenario_standings to helper
-    leaders = [t for t in remaining_to_rank if _is_division_leader(t, teams, all_div_records, scenario_standings)]
+    leaders = [t for t in remaining_to_rank if t in division_leaders]
     non_leaders = [t for t in remaining_to_rank if t not in leaders]
 
     if leaders and non_leaders: # Rule applies only if mix of leaders/non-leaders
-        # Pass scenario_standings in recursive calls
         ranked_leaders = break_multi_way_tie(leaders, all_h2h_records, all_div_records,
-                                             all_conf_records, all_point_diffs, teams,
-                                             playoff_eligible_east, playoff_eligible_west, scenario_standings)
+                                             all_conf_records, all_point_diffs, team_info,
+                                             playoff_eligible_east, playoff_eligible_west, division_leaders)
         ranked_non_leaders = break_multi_way_tie(non_leaders, all_h2h_records, all_div_records,
-                                                 all_conf_records, all_point_diffs, teams,
-                                                 playoff_eligible_east, playoff_eligible_west, scenario_standings)
+                                                 all_conf_records, all_point_diffs, team_info,
+                                                 playoff_eligible_east, playoff_eligible_west, division_leaders)
         # Assign the 'division_leader' tag primarily to the leaders breaking the tie here
         ranked_list = [(t, "division_leader" if t in leaders else tb) for t, tb in ranked_leaders] + \
                       [(t, tb) for t, tb in ranked_non_leaders]
@@ -405,13 +283,13 @@ def break_multi_way_tie(tied_teams: List[str],
          return ranked_list
 
     # (3) Division won-lost percentage (only if ALL teams are in same division)
-    first_team_div = teams.filter(pl.col('team') == remaining_to_rank[0]).select('division').item()
+    first_team_div = team_info[remaining_to_rank[0]]['division']
     all_same_division = True
     for team in remaining_to_rank[1:]:
-        if teams.filter(pl.col('team') == team).select('division').item() != first_team_div:
+        if team_info[team]['division'] != first_team_div:
             all_same_division = False
             break
-            
+
     if all_same_division:
         if apply_tiebreaker(lambda t: _get_div_pct(t, all_div_records), "division_record_pct"):
              return ranked_list
@@ -422,7 +300,7 @@ def break_multi_way_tie(tied_teams: List[str],
 
     # (5) Better winning percentage against teams eligible for the playoffs in own conference
     # Determine own conference playoff eligible list based on the first team (all tied teams are in the same conf)
-    first_team_conf = teams.filter(pl.col('team') == remaining_to_rank[0]).select('conf').item()
+    first_team_conf = team_info[remaining_to_rank[0]]['conf']
     own_conf_eligible = playoff_eligible_east if first_team_conf == 'East' else playoff_eligible_west
     if apply_tiebreaker(lambda t: _get_vs_playoff_eligible_pct(t, own_conf_eligible, all_h2h_records), "vs_playoff_eligible_own_conf_pct"):
          return ranked_list
@@ -431,316 +309,263 @@ def break_multi_way_tie(tied_teams: List[str],
     # This is the final tiebreaker; it should fully rank the remaining teams.
     final_sort = sorted(remaining_to_rank, key=lambda t: all_point_diffs.get(t, -float('inf')), reverse=True)
     ranked_list.extend([(t, "point_differential") for t in final_sort])
-    
+
     return ranked_list
 
 def model(dbt, sess):
-    # Get the necessary data and convert to Polars
-    simulator = pl.from_pandas(dbt.ref("reg_season_simulator").df())
-    teams = pl.from_pandas(dbt.ref("nba_teams").df())
-    results = pl.from_pandas(dbt.ref("nba_raw_results").df())
-    
+    # Small inputs: fetched as plain Python rows (30 teams, one row per game played). The (large)
+    # simulator is aggregated inside DuckDB below rather than materialized in Python.
+    teams_rel = dbt.ref("nba_teams")
+    team_rows = [dict(zip(teams_rel.columns, row)) for row in teams_rel.fetchall()]
+    results = dbt.ref("nba_raw_results").project('"HomeTm", "VisTm", winner, winner_pts, loser_pts').fetchall()
+
     # Create team info dictionary for faster lookups
-    team_info = {row['team']: dict(row) for row in teams.iter_rows(named=True)}
-    
-    # Create a mapping of team abbreviations to full names and vice-versa
-    team_map = dict(zip(teams["team"].to_list(), teams["team_long"].to_list()))
-    team_abbr_map = dict(zip(teams["team_long"].to_list(), teams["team"].to_list()))
+    team_info = {row['team']: row for row in team_rows}
 
-    # Pre-calculate all records using Polars operations
-    all_teams = teams["team"].to_list()
-    
-    # --- Vectorized H2H Calculation ---
-    # Map full names in results to abbreviations
-    results_with_abbr = results.with_columns([
-        pl.col("HomeTm").replace(team_abbr_map).alias("HomeTm_abbr"),
-        pl.col("VisTm").replace(team_abbr_map).alias("VisTm_abbr"),
-        pl.col("winner").replace(team_abbr_map).alias("winner_abbr")
-    ])
+    # Mapping of full team names to abbreviations (names without a mapping are kept as-is)
+    team_abbr_map = {row['team_long']: row['team'] for row in team_rows}
+    all_teams = [row['team'] for row in team_rows]
 
-    # Determine team1/team2 for consistent pairing (team1 < team2 alphabetically)
-    h2h_results = results_with_abbr.with_columns([
-        pl.min_horizontal(pl.col("HomeTm_abbr"), pl.col("VisTm_abbr")).alias("team1"),
-        pl.max_horizontal(pl.col("HomeTm_abbr"), pl.col("VisTm_abbr")).alias("team2")
-    ])
+    # --- Head-to-head wins per pair, and point differential per team, in one pass over the games ---
+    # Every pair of teams gets an entry in both directions, (0, 0) if they have not played.
+    all_h2h_records = {(t1, t2): (0, 0) for t1 in all_teams for t2 in all_teams if t1 != t2}
+    # Every team gets an entry, 0 if it has no games.
+    all_point_diffs = {team: 0 for team in all_teams}
 
-    # Calculate wins for team1 and team2 in each game
-    h2h_results = h2h_results.with_columns([
-        pl.when(pl.col("winner_abbr") == pl.col("team1")).then(1).otherwise(0).alias("team1_won"),
-        pl.when(pl.col("winner_abbr") == pl.col("team2")).then(1).otherwise(0).alias("team2_won")
-    ])
+    for home_full, vis_full, winner_full, winner_pts, loser_pts in results:
+        home = team_abbr_map.get(home_full, home_full)
+        vis = team_abbr_map.get(vis_full, vis_full)
+        winner = team_abbr_map.get(winner_full, winner_full)
 
-    # Aggregate wins for each pair
-    h2h_summary = h2h_results.group_by(["team1", "team2"]).agg([
-        pl.sum("team1_won"),
-        pl.sum("team2_won")
-    ])
+        if (home, vis) in all_h2h_records:
+            home_wins, vis_wins = all_h2h_records[(home, vis)]
+            if winner == home:
+                home_wins += 1
+            elif winner == vis:
+                vis_wins += 1
+            all_h2h_records[(home, vis)] = (home_wins, vis_wins)
+            all_h2h_records[(vis, home)] = (vis_wins, home_wins)
 
-    # Create all possible team pairs to ensure all matchups are covered
-    all_pairs_df = pl.DataFrame({
-        't1': [t1 for t1 in all_teams for t2 in all_teams if t1 < t2],
-        't2': [t2 for t1 in all_teams for t2 in all_teams if t1 < t2]
-    })
+        if winner_pts is not None and loser_pts is not None:
+            # Point difference from the home team's perspective
+            diff = winner_pts - loser_pts if (home is not None and home == winner) else loser_pts - winner_pts
+            if home in all_point_diffs:
+                all_point_diffs[home] += diff
+            if vis in all_point_diffs:
+                all_point_diffs[vis] -= diff
 
-    # Join summary with all pairs and fill missing games with 0 wins
-    h2h_final = all_pairs_df.join(
-        h2h_summary, 
-        left_on=['t1', 't2'], 
-        right_on=['team1', 'team2'], 
-        how='left'
-    ).with_columns([
-        pl.col('team1_won').fill_null(0),
-        pl.col('team2_won').fill_null(0)
-    ]).select(['t1', 't2', 'team1_won', 'team2_won'])
-
-    # Convert to dictionary for faster lookups, ensuring both (t1, t2) and (t2, t1) exist
-    all_h2h_records = {}
-    for row in h2h_final.iter_rows(named=True):
-        t1, t2, t1_wins, t2_wins = row['t1'], row['t2'], row['team1_won'], row['team2_won']
-        all_h2h_records[(t1, t2)] = (t1_wins, t2_wins)
-        all_h2h_records[(t2, t1)] = (t2_wins, t1_wins)
-        
-    # Add entries for teams against themselves (0, 0) if needed by downstream logic, though typically not required for H2H
-    # for team in all_teams:
-    #     if (team, team) not in all_h2h_records:
-    #          all_h2h_records[(team, team)] = (0, 0)
-    # --- End Vectorized H2H Calculation ---
-
-    # --- Vectorized Division and Conference Record Calculation ---
-    # Prepare team info for joins
-    teams_sel = teams.select(['team', 'conf', 'division'])
-
-    # Join h2h results with team info for both teams
-    h2h_teams = h2h_final.join(
-        teams_sel, left_on='t1', right_on='team'
-    ).rename({
-        'conf': 'conf_t1',
-        'division': 'division_t1'
-    }).join(
-        teams_sel, left_on='t2', right_on='team'
-    ).rename({
-        'conf': 'conf_t2',
-        'division': 'division_t2'
-    })
-
-    # Create perspective from team1's view
-    persp1 = h2h_teams.select([
-        pl.col('t1').alias('team'),
-        pl.col('conf_t1'),
-        pl.col('division_t1'),
-        pl.col('conf_t2'),
-        pl.col('division_t2'),
-        pl.col('team1_won').alias('wins'),
-        pl.col('team2_won').alias('losses')
-    ])
-
-    # Create perspective from team2's view
-    persp2 = h2h_teams.select([
-        pl.col('t2').alias('team'),
-        pl.col('conf_t2').alias('conf_t1'), # Rename cols to match persp1
-        pl.col('division_t2').alias('division_t1'),
-        pl.col('conf_t1').alias('conf_t2'),
-        pl.col('division_t1').alias('division_t2'),
-        pl.col('team2_won').alias('wins'),
-        pl.col('team1_won').alias('losses')
-    ])
-
-    # Combine perspectives
-    all_perspectives = pl.concat([persp1, persp2])
-
-    # Calculate Division Records
-    div_summary = all_perspectives.filter(
-        pl.col('division_t1') == pl.col('division_t2')
-    ).group_by('team').agg([
-        pl.sum('wins').alias('div_wins'), 
-        pl.sum('losses').alias('div_losses')
-    ])
-
-    # Calculate Conference Records
-    conf_summary = all_perspectives.filter(
-        pl.col('conf_t1') == pl.col('conf_t2')
-    ).group_by('team').agg([
-        pl.sum('wins').alias('conf_wins'), 
-        pl.sum('losses').alias('conf_losses')
-    ])
-
-    # Convert summaries to dictionaries
-    all_div_records = {row['team']: (row['div_wins'], row['div_losses']) 
-                      for row in div_summary.iter_rows(named=True)}
-    all_conf_records = {row['team']: (row['conf_wins'], row['conf_losses']) 
-                       for row in conf_summary.iter_rows(named=True)}
-
-    # Ensure all teams are in the dictionaries
+    # --- Division and conference records: head-to-head totals against same-division/conference teams ---
+    all_div_records = {}
+    all_conf_records = {}
     for team in all_teams:
-        if team not in all_div_records:
-            all_div_records[team] = (0, 0)
-        if team not in all_conf_records:
-            all_conf_records[team] = (0, 0)
-    # --- End Vectorized Division and Conference Record Calculation ---
-    
-    # --- Vectorized Point Differential Calculation ---
-    # Use results_with_abbr which has HomeTm_abbr, VisTm_abbr, winner_abbr
-    # Calculate point difference from the perspective of the home team
-    results_with_diff = results_with_abbr.with_columns([
-        pl.when(pl.col("HomeTm_abbr") == pl.col("winner_abbr"))
-          .then(pl.col("winner_pts") - pl.col("loser_pts"))
-          .otherwise(pl.col("loser_pts") - pl.col("winner_pts"))
-          .alias("game_diff_home_perspective")
-    ])
+        info = team_info[team]
+        div_wins = div_losses = conf_wins = conf_losses = 0
+        for opponent in all_teams:
+            if opponent == team:
+                continue
+            w, l = all_h2h_records[(team, opponent)]
+            opp_info = team_info[opponent]
+            if info['division'] is not None and info['division'] == opp_info['division']:
+                div_wins += w
+                div_losses += l
+            if info['conf'] is not None and info['conf'] == opp_info['conf']:
+                conf_wins += w
+                conf_losses += l
+        all_div_records[team] = (div_wins, div_losses)
+        all_conf_records[team] = (conf_wins, conf_losses)
 
-    # Create DataFrame for home team differentials
-    home_diffs = results_with_diff.select([
-        pl.col("HomeTm_abbr").alias("team"),
-        pl.col("game_diff_home_perspective").alias("diff")
-    ])
+    # --- Per-scenario standings, tie detection and ranking (vectorized) ---
+    # The tiebreak *rules* above are untouched; what is vectorized is everything around them.
+    # A tied group's finishing order depends only on (a) which teams are tied, (b) which of them
+    # lead their division and, only if the tie survives to the playoff-eligible rules, (c) the
+    # scenario's playoff-eligible teams. So instead of walking 10k scenarios in Python we:
+    #   1. count wins per scenario/team in DuckDB and pivot them into a [scenario x team] matrix,
+    #   2. sort each conference by wins (team name second) and find the runs of equal wins,
+    #   3. resolve each DISTINCT (tied teams, division leaders among them) key once with the rule
+    #      functions (a few thousand calls instead of one or more per scenario),
+    #   4. scatter the resolved orders back to every scenario with numpy indexing,
+    #   5. hand DuckDB integer columns and let it attach the strings, so no per-row Python
+    #      objects (and no pandas) are involved on the way out.
+    conf_names = ("East", "West")
+    known_teams = [t for t in team_info if t is not None]
+    conf_teams = [sorted(t for t in known_teams if team_info[t]['conf'] == c) for c in conf_names]
+    # Teams outside East/West are never ranked but still count towards division leadership.
+    idx_teams = conf_teams[0] + conf_teams[1] + [t for t in known_teams if team_info[t]['conf'] not in conf_names]
+    n_teams = len(idx_teams)
+    if max(len(ct) for ct in conf_teams) > 31:
+        raise ValueError("nba_tiebreakers_optimized supports at most 31 teams per conference")
 
-    # Create DataFrame for visitor team differentials (negative of home diff)
-    away_diffs = results_with_diff.select([
-        pl.col("VisTm_abbr").alias("team"),
-        (-pl.col("game_diff_home_perspective")).alias("diff")
-    ])
+    # Wins per (scenario, team). Teams missing from nba_teams (and NULL winners) are dropped here;
+    # they never reached the standings before either.
+    sim = dbt.ref("reg_season_simulator").aggregate(
+        "scenario_id, winning_team, count(*) AS wins", "scenario_id, winning_team"
+    ).project(
+        f"scenario_id::BIGINT AS scenario_id, list_position({_sql_str_list(idx_teams)}, winning_team) AS t, wins"
+    ).filter("t > 0 AND scenario_id IS NOT NULL").fetchnumpy()
 
-    # Combine home and away differentials
-    all_diffs = pl.concat([home_diffs, away_diffs])
+    if len(sim["scenario_id"]) == 0:
+        import pandas as pd
+        return pd.DataFrame([])
 
-    # Group by team and sum differentials
-    point_diff_summary = all_diffs.group_by("team").agg(
-        pl.sum("diff").alias("total_diff")
-    )
+    scenario_ids, row_of = np.unique(sim["scenario_id"], return_inverse=True)
+    n_scen = len(scenario_ids)
+    wins = np.zeros((n_scen, n_teams), dtype=np.int64)  # 0 == team has no wins == absent from standings
+    wins[row_of, sim["t"].astype(np.int64) - 1] = sim["wins"]
 
-    # Convert to dictionary
-    all_point_diffs = {row['team']: row['total_diff'] for row in point_diff_summary.iter_rows(named=True)}
+    # Undisputed division leaders: most wins in the division with nobody sharing that total.
+    leader = np.zeros((n_scen, n_teams), dtype=bool)
+    division_cols: Dict[str, List[int]] = {}
+    for i, t in enumerate(idx_teams):
+        if team_info[t]['division'] is not None:
+            division_cols.setdefault(team_info[t]['division'], []).append(i)
+    for cols in division_cols.values():
+        sub = wins[:, cols]
+        top = (sub == sub.max(axis=1, keepdims=True)) & (sub > 0)
+        leader[:, cols] = top & (top.sum(axis=1, keepdims=True) == 1)
 
-    # Ensure all teams are in the dictionary, defaulting to 0 if they had no games
-    for team in all_teams:
-        if team not in all_point_diffs:
-            all_point_diffs[team] = 0
-    # --- End Vectorized Point Differential Calculation ---
-    
-    # Pre-calculate wins and losses for each team in each scenario
-    wins = simulator.group_by(['scenario_id', 'winning_team']).count().rename({'count': 'wins', 'winning_team': 'team'})
-    losses = simulator.filter(
-        ((pl.col('home_team') != pl.col('winning_team')) & pl.col('home_team').is_not_null()) |
-        ((pl.col('visiting_team') != pl.col('winning_team')) & pl.col('visiting_team').is_not_null())
-    ).group_by(['scenario_id', 'home_team']).count().rename({'count': 'losses', 'home_team': 'team'})
-    
-    # Merge wins and losses
-    standings = wins.join(losses, on=['scenario_id', 'team'], how='outer').fill_null(0)
-    
-    # Join standings with teams to get conference info
-    standings = standings.join(teams.select(['team', 'conf', 'division']), on='team', how='left')
-    
-    # Process each scenario
-    output_data = []
-    scenario_ids = standings['scenario_id'].unique().to_list()
-    
-    for scenario_id in scenario_ids:
-        try:
-            # Get standings for this scenario
-            scenario_standings = standings.filter(pl.col('scenario_id') == scenario_id)
-            
-            # Calculate playoff eligible teams (top 10 per conference, with ties)
-            def get_playoff_eligible(standings_df: pl.DataFrame, conf: str) -> List[str]:
-                conf_standings = standings_df.filter(pl.col('conf') == conf).sort('wins', descending=True)
-                if conf_standings.height == 0:
-                    return []
-                # Find the 10th best win total (or last if fewer than 10 teams)
-                cutoff_index = min(9, conf_standings.height - 1)
-                tenth_place_wins = conf_standings[cutoff_index]['wins'].item()
-                # Include all teams with wins >= 10th place wins
-                eligible = conf_standings.filter(pl.col('wins') >= tenth_place_wins)
-                return eligible['team'].to_list()
+    # Pass 1 over conferences: standings order, playoff-eligible sets and tied runs.
+    conf_state = []
+    elig_mask = [np.zeros(n_scen, dtype=np.int64) for _ in conf_names]
+    base = 0
+    for ci, cteams in enumerate(conf_teams):
+        n = len(cteams)
+        conf_wins = wins[:, base:base + n]
+        bit = np.left_shift(1, np.arange(n, dtype=np.int64))
+        # Standings: wins desc, team name asc (columns are in name order, the sort is stable)
+        order = np.argsort(-conf_wins, axis=1, kind='stable')
+        sorted_wins = np.take_along_axis(conf_wins, order, axis=1)
+        valid = sorted_wins > 0
+        if not valid.any():
+            base += n
+            continue
+        # Playoff eligible: top 10 plus anyone tied with 10th place
+        n_present = valid.sum(axis=1)
+        cutoff = np.clip(np.minimum(9, n_present - 1), 0, None)
+        tenth_place_wins = sorted_wins[np.arange(n_scen), cutoff]
+        elig_mask[ci] = ((conf_wins >= tenth_place_wins[:, None]) & (conf_wins > 0)) @ bit
 
-            playoff_eligible_east = get_playoff_eligible(scenario_standings, 'East')
-            playoff_eligible_west = get_playoff_eligible(scenario_standings, 'West')
-            # Removed top_10_overall as it's not used
+        # Flatten the standings row-major; a "run" is a maximal group of teams with equal wins
+        new_run = np.ones((n_scen, n), dtype=bool)
+        new_run[:, 1:] = sorted_wins[:, 1:] != sorted_wins[:, :-1]
+        pos_row, pos_rank = np.nonzero(valid)
+        team_local = order[valid]
+        run_start = np.flatnonzero(new_run[valid])
+        run_len = np.diff(np.append(run_start, len(team_local)))
+        team_bit = bit[team_local]
+        group_mask = np.add.reduceat(team_bit, run_start)
+        leader_mask = np.add.reduceat(team_bit * leader[pos_row, base + team_local], run_start)
+        leader_mask[run_len <= 2] = 0  # division leadership only matters for 3+ team ties
+        keys, run_result = np.unique(group_mask | (leader_mask << n), return_inverse=True)
+        conf_state.append((ci, base, n, pos_row, pos_rank, run_start, run_len, keys.tolist(), run_result))
+        base += n
 
-            # Group teams by conference and wins
-            east_standings = scenario_standings.filter(pl.col('conf') == 'East').sort('wins', descending=True)
-            west_standings = scenario_standings.filter(pl.col('conf') == 'West').sort('wins', descending=True)
-            
-            # Process each conference
-            def process_standings(conf_standings: pl.DataFrame, scenario_standings_full: pl.DataFrame):
-                # ^^ Added scenario_standings_full parameter
-                current_wins = None
-                tied_teams = []
-                rankings = []
-                
-                for row in conf_standings.iter_rows(named=True):
-                    if current_wins is None or row['wins'] == current_wins:
-                        tied_teams.append(row['team'])
-                        current_wins = row['wins']
-                    else:
-                        if len(tied_teams) > 1:
-                            # Break the tie (uses playoff_eligible_* from outer scope)
-                            resolved = break_multi_way_tie(tied_teams, all_h2h_records, all_div_records,
-                                                         all_conf_records, all_point_diffs, teams,
-                                                         playoff_eligible_east, playoff_eligible_west, 
-                                                         scenario_standings_full)
-                            rankings.extend(resolved)
-                        else:
-                            rankings.extend([(t, "no_tie") for t in tied_teams])
-                        tied_teams = [row['team']]
-                        current_wins = row['wins']
-                
-                # Handle any remaining tied teams
-                if tied_teams:
-                    if len(tied_teams) > 1:
-                        # Pass scenario_standings_full
-                        resolved = break_multi_way_tie(tied_teams, all_h2h_records, all_div_records,
-                                                     all_conf_records, all_point_diffs, teams,
-                                                     playoff_eligible_east, playoff_eligible_west, 
-                                                     scenario_standings_full)
-                        rankings.extend(resolved)
-                    else:
-                        rankings.extend([(t, "no_tie") for t in tied_teams])
-                
-                return rankings
-            
-            # Process rankings for this scenario
-            # Pass scenario_standings as the second argument
-            east_rankings = process_standings(east_standings, scenario_standings)
-            west_rankings = process_standings(west_standings, scenario_standings)
-            
-            # Add East teams
-            rank = 1
-            for team, tiebreaker in east_rankings:
-                try:
-                    team_info_row = team_info[team]
-                    team_wins = scenario_standings.filter(pl.col('team') == team)['wins'].item()
-                    output_data.append({
-                        "scenario_id": scenario_id,
-                        "team": team,
-                        "conference": "East",
-                        "rank": rank,
-                        "division": team_info_row['division'],
-                        "tiebreaker_used": tiebreaker,
-                        "wins": team_wins
-                    })
-                    rank += 1
-                except Exception as e:
-                    print(f"Error processing East team {team} in scenario {scenario_id}: {e}")
-            
-            # Add West teams
-            rank = 1
-            for team, tiebreaker in west_rankings:
-                try:
-                    team_info_row = team_info[team]
-                    team_wins = scenario_standings.filter(pl.col('team') == team)['wins'].item()
-                    output_data.append({
-                        "scenario_id": scenario_id,
-                        "team": team,
-                        "conference": "West",
-                        "rank": rank,
-                        "division": team_info_row['division'],
-                        "tiebreaker_used": tiebreaker,
-                        "wins": team_wins
-                    })
-                    rank += 1
-                except Exception as e:
-                    print(f"Error processing West team {team} in scenario {scenario_id}: {e}")
-        except Exception as e:
-            print(f"Error processing scenario {scenario_id}: {e}")
-    
-    # Convert final output to pandas DataFrame
-    return pd.DataFrame(output_data) 
+    def _teams_in(mask: int, cteams: List[str]) -> List[str]:
+        return [t for i, t in enumerate(cteams) if (mask >> i) & 1]
+
+    labels: List[str] = []
+    label_idx: Dict[str, int] = {}
+    eligible_lists: List[Dict[int, List[str]]] = [{}, {}]
+
+    out_row, out_team, out_conf, out_rank, out_label = [], [], [], [], []
+
+    # Pass 2 over conferences: resolve each distinct tied group once, then broadcast.
+    for ci, base, n, pos_row, pos_rank, run_start, run_len, keys, run_result in conf_state:
+        cteams = conf_teams[ci]
+        local_idx = {t: i for i, t in enumerate(cteams)}
+        res_team: List[int] = []    # resolved orders, concatenated
+        res_label: List[int] = []
+        res_offset: List[int] = []  # start of each result in res_team/res_label
+
+        def _add_result(ranked: List[Tuple[str, str]]) -> int:
+            res_offset.append(len(res_team))
+            for team, tiebreaker in ranked:
+                res_team.append(local_idx[team])
+                li = label_idx.get(tiebreaker)
+                if li is None:
+                    li = label_idx[tiebreaker] = len(labels)
+                    labels.append(tiebreaker)
+                res_label.append(li)
+            return len(res_offset) - 1
+
+        probe = _EligibleProbe()
+        needs_eligible = np.zeros(len(keys), dtype=bool)
+        key_groups = {}
+        for ki, key in enumerate(keys):
+            group = _teams_in(key & ((1 << n) - 1), cteams)  # name order, as in the standings
+            if len(group) == 1:
+                _add_result([(group[0], "no_tie")])
+                continue
+            group_leaders = set(_teams_in(key >> n, cteams))
+            try:
+                ranked = break_multi_way_tie(group, all_h2h_records, all_div_records, all_conf_records,
+                                             all_point_diffs, team_info, probe, probe, group_leaders)
+            except _NeedsPlayoffEligible:
+                needs_eligible[ki] = True
+                key_groups[ki] = (group, group_leaders)
+                ranked = []
+            _add_result(ranked)
+
+        if key_groups:
+            # These ties reach the playoff-eligible rules: resolve per (group, eligible sets).
+            run_result = run_result.copy()
+            memo: Dict[Tuple[int, int, int], int] = {}
+            ctx_runs = np.flatnonzero(needs_eligible[run_result])
+            ctx_rows = pos_row[run_start[ctx_runs]]
+            for r, ki, east_mask, west_mask in zip(ctx_runs.tolist(), run_result[ctx_runs].tolist(),
+                                                   elig_mask[0][ctx_rows].tolist(), elig_mask[1][ctx_rows].tolist()):
+                memo_key = (ki, east_mask, west_mask)
+                result_id = memo.get(memo_key)
+                if result_id is None:
+                    eligible = []
+                    for cj, mask in ((0, east_mask), (1, west_mask)):
+                        lst = eligible_lists[cj].get(mask)
+                        if lst is None:
+                            lst = eligible_lists[cj][mask] = _teams_in(mask, conf_teams[cj])
+                        eligible.append(lst)
+                    group, group_leaders = key_groups[ki]
+                    result_id = memo[memo_key] = _add_result(break_multi_way_tie(
+                        group, all_h2h_records, all_div_records, all_conf_records, all_point_diffs,
+                        team_info, eligible[0], eligible[1], group_leaders))
+                run_result[r] = result_id
+
+        # Broadcast: standings position p belongs to run r(p); it gets the (p - start of r)-th
+        # entry of that run's resolved order.
+        src = (np.repeat(np.asarray(res_offset, dtype=np.int64)[run_result] - run_start, run_len)
+               + np.arange(len(pos_row)))
+        out_row.append(pos_row)
+        out_team.append(np.asarray(res_team, dtype=np.int64)[src] + base)
+        out_label.append(np.asarray(res_label, dtype=np.int64)[src])
+        out_rank.append(pos_rank + 1)
+        out_conf.append(np.full(len(pos_row), ci + 1, dtype=np.int8))
+
+    if not out_row:
+        import pandas as pd
+        return pd.DataFrame([])
+
+    # Row order: scenario, then East before West, then rank (stable sort keeps the last two)
+    row = np.concatenate(out_row)
+    by_scenario = np.argsort(row, kind='stable')
+    row = row[by_scenario]
+    team = np.concatenate(out_team)[by_scenario]
+
+    # Integer columns go to DuckDB as-is; team/conference/division/tiebreaker strings are attached
+    # there from small lookup lists. Returned as a relation, which dbt-duckdb materializes directly.
+    sess.register("__nba_tiebreakers_optimized_cols", {
+        "scenario_id": scenario_ids[row],
+        "t": (team + 1).astype(np.int16),
+        "c": np.concatenate(out_conf)[by_scenario],
+        "rank": np.concatenate(out_rank)[by_scenario],
+        "tb": (np.concatenate(out_label)[by_scenario] + 1).astype(np.int16),
+        "wins": wins[row, team],
+    })
+    return sess.sql(f"""
+        SELECT
+            scenario_id,
+            {_sql_str_list(idx_teams)}[t] AS team,
+            {_sql_str_list(conf_names)}[c] AS conference,
+            rank,
+            {_sql_str_list([team_info[t]['division'] for t in idx_teams])}[t] AS division,
+            {_sql_str_list(labels)}[tb] AS tiebreaker_used,
+            wins
+        FROM __nba_tiebreakers_optimized_cols
+    """)
