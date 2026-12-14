@@ -178,9 +178,11 @@ with
             group_rank,
             row_number() over (
                 partition by scenario_id, conf
-                order by wins desc, pt_diff desc, random()
+                order by wins desc, pt_diff desc, random_draw
             ) as wildcard_rank
-        from cte_ranked_wins r
+        -- duckdb 2.x disallows volatile window order expressions, so materialize
+        -- the random drawing as a column first
+        from (select *, random() as random_draw from cte_ranked_wins) r
         where group_rank = 2
     ),
 

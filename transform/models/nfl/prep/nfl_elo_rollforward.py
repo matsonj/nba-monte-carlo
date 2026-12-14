@@ -21,7 +21,6 @@ def model(dbt, sess):
         .project("game_id, visiting_team, home_team, winning_team, game_result,neutral_site,margin")
         .order("game_id")
     )
-    nba_elo_latest.execute()
     columns = ["game_id", "visiting_team", "visiting_team_elo_rating", "home_team", "home_team_elo_rating", "winning_team", "elo_change","margin"]
     rows = []
     for (game_id, vteam, hteam, winner, game_result,neutral_site,margin) in nba_elo_latest.fetchall():

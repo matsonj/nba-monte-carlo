@@ -1,493 +1,328 @@
-import pandas as pd
-import polars as pl
-from typing import List, Tuple
+"""NFL playoff seeding with tiebreakers, vectorized over all scenarios.
+
+Every scenario has the same 32 teams, so results are held in dense numpy arrays
+indexed [scenario, team] / [scenario, team, opponent] and every tiebreaker is
+computed for all scenarios at once (looping only over the 8 divisions and 2
+conferences).
+
+The model needs only duckdb and numpy: DuckDB encodes the simulator rows as
+small integers on the way in and decodes the result on the way out, so no
+dataframe library is imported and no string column ever reaches Python.
+
+Semantics (kept identical to the previous polars implementation):
+- A tie counts as half a win (credit 0.5) for standings and for every
+  percentage tiebreaker (h2h, division, conference, common games, SOS).
+  Strength of victory counts only true wins. Output 'wins' is actual wins,
+  plus a separate 'ties' column.
+- Win credit is carried as integer half-wins (win 2, tie 1) in the pairwise
+  arrays and halved only where a percentage is formed; halves are exact in
+  floating point, so the percentages are unchanged.
+- A tiebreaker value that the old implementation left null is encoded as -inf:
+  in a descending struct rank null sorts below every value and equals only
+  another null, which -inf reproduces.
+- Strength of victory / schedule are means summed sequentially in the order
+  the team's games appear (home games in simulator order, then away games),
+  which is bit-for-bit what the polars group_by mean produced. np.bincount
+  accumulates its weights in input order, so it gives the same sums.
+"""
+import numpy as np
+
+NULL = -np.inf
+
+LABELS = [
+    "wins", "head-to-head", "division record", "common games",
+    "conference record", "strength of victory", "strength of schedule", "team name",
+]
+(WINS, H2H, DIV_RECORD, COMMON, CONF_RECORD, SOV, SOS, TEAM_NAME) = range(len(LABELS))
 
 
-def _win_credit(team_col: str) -> pl.Expr:
-    """1 for a win, 0.5 for a tie (null winning_team), 0 for a loss.
+def _sql_list(values):
+    return "[" + ", ".join("'" + v.replace("'", "''") + "'" for v in values) + "]"
 
-    NFL win percentage counts a tie as half a win and half a loss, and every
-    percentage-based tiebreaker (h2h, division, conference, common games,
-    strength of schedule) inherits that, so 'won' carries the half credit.
+
+def _h2h(w2, eq):
+    """Head-to-head among teams of the same group with identical win credit.
+
+    w2: (S, n, n) half-wins of group team i over group team j; eq: (S, n, n)
+    same win credit. Returns (h2h_wins, h2h_games, has_row); has_row is False
+    for a team with no same-wins partner (the old join produced no row).
     """
-    return (
-        pl.when(pl.col("winning_team").is_null()).then(0.5)
-        .when(pl.col("winning_team") == pl.col(team_col)).then(1.0)
-        .otherwise(0.0)
-    )
+    mask = eq & ~np.eye(eq.shape[1], dtype=bool)
+    h2h_wins = (w2 * mask).sum(-1) * 0.5
+    h2h_games = ((w2 + w2.transpose(0, 2, 1)) * mask).sum(-1) * 0.5
+    return h2h_wins, h2h_games, mask.any(-1)
 
 
-def _build_long_games(simulator: pl.DataFrame) -> pl.DataFrame:
-    """Return long perspective: one row per team-game with opponent and win credit."""
-    return pl.concat([
-        simulator.select([
-            "scenario_id",
-            pl.col("home_team").alias("team"),
-            pl.col("visiting_team").alias("opponent"),
-            _win_credit("home_team").alias("won"),
-        ]),
-        simulator.select([
-            "scenario_id",
-            pl.col("visiting_team").alias("team"),
-            pl.col("home_team").alias("opponent"),
-            _win_credit("visiting_team").alias("won"),
-        ]),
-    ])
+def _common(g, w2):
+    """Record against common opponents of the candidate group.
 
-
-def _team_records(long_games: pl.DataFrame) -> pl.DataFrame:
-    # 'wins' is win credit (wins + 0.5 * ties) and drives all ranking; with every
-    # team playing the same schedule length it orders identically to win pct.
-    # 'true_wins' / 'ties' are the actual counts reported in the output.
-    return long_games.group_by(["scenario_id", "team"]).agg([
-        pl.sum("won").alias("wins"),
-        (pl.col("won") == 1.0).sum().alias("true_wins"),
-        (pl.col("won") == 0.5).sum().alias("ties"),
-        pl.len().alias("games"),
-    ]).with_columns([
-        (pl.col("games") - pl.col("true_wins") - pl.col("ties")).alias("losses")
-    ])
-
-
-def _div_conf_records(long_games: pl.DataFrame, teams: pl.DataFrame) -> Tuple[pl.DataFrame, pl.DataFrame]:
-    games_with_meta = long_games.join(
-        teams.rename({"team": "team_meta", "conf": "team_conf", "division": "team_division"}),
-        left_on="team", right_on="team_meta", how="left",
-    ).join(
-        teams.rename({"team": "opp_meta", "conf": "opp_conf", "division": "opp_division"}),
-        left_on="opponent", right_on="opp_meta", how="left",
-    )
-
-    div = games_with_meta.filter(pl.col("team_division") == pl.col("opp_division")).group_by([
-        "scenario_id", "team"
-    ]).agg([
-        pl.sum("won").alias("div_wins"),
-        (pl.count() - pl.sum("won")).alias("div_losses"),
-    ])
-
-    conf = games_with_meta.filter(pl.col("team_conf") == pl.col("opp_conf")).group_by([
-        "scenario_id", "team"
-    ]).agg([
-        pl.sum("won").alias("conf_wins"),
-        (pl.count() - pl.sum("won")).alias("conf_losses"),
-    ])
-
-    return div, conf
-
-
-def _h2h_summary(simulator: pl.DataFrame) -> pl.DataFrame:
-    pairs = simulator.with_columns([
-        pl.min_horizontal(pl.col("home_team"), pl.col("visiting_team")).alias("team1"),
-        pl.max_horizontal(pl.col("home_team"), pl.col("visiting_team")).alias("team2"),
-    ]).with_columns([
-        _win_credit("team1").alias("team1_won"),
-        _win_credit("team2").alias("team2_won"),
-    ])
-    # team1_wins + team2_wins == games played, since a tie gives each side 0.5
-    return pairs.group_by(["scenario_id", "team1", "team2"]).agg([
-        pl.sum("team1_won").alias("team1_wins"),
-        pl.sum("team2_won").alias("team2_wins"),
-    ])
-
-
-def _h2h_metrics(candidates: pl.DataFrame, h2h: pl.DataFrame, group_keys: List[str]) -> pl.DataFrame:
-    pairs = candidates.join(
-        candidates.select(group_keys + [pl.col("team").alias("opponent"), "wins"]),
-        on=group_keys + ["wins"], how="inner",
-    ).filter(pl.col("team") != pl.col("opponent"))
-
-    norm = pairs.with_columns([
-        pl.min_horizontal(pl.col("team"), pl.col("opponent")).alias("team1"),
-        pl.max_horizontal(pl.col("team"), pl.col("opponent")).alias("team2"),
-        pl.col("team").alias("lookup_team"),
-    ])
-
-    joined = norm.join(h2h, on=["scenario_id", "team1", "team2"], how="left").with_columns([
-        pl.when(pl.col("lookup_team") == pl.col("team1")).then(pl.col("team1_wins").fill_null(0)).otherwise(pl.col("team2_wins").fill_null(0)).alias("h2h_wins"),
-        (pl.col("team1_wins").fill_null(0) + pl.col("team2_wins").fill_null(0)).alias("h2h_games"),
-    ])
-
-    return joined.group_by(group_keys + ["wins", "lookup_team"]).agg([
-        pl.sum("h2h_wins").alias("h2h_wins"),
-        pl.sum("h2h_games").alias("h2h_games"),
-    ]).with_columns([
-        (pl.col("h2h_wins") / (pl.col("h2h_games") + 1e-10)).alias("h2h_pct"),
-    ]).rename({"lookup_team": "team"})
-
-
-def _common_metrics(candidates: pl.DataFrame, long_games: pl.DataFrame, group_keys: List[str]) -> pl.DataFrame:
-    team_opps = candidates.join(long_games, on=["scenario_id", "team"], how="inner").select([
-        "scenario_id", *group_keys[1:], "team", "opponent", "won"
-    ])
-
-    counts = team_opps.group_by(["scenario_id", *group_keys[1:], "opponent"]).agg([
-        pl.col("team").n_unique().alias("teams_played"),
-    ]).join(
-        candidates.group_by(["scenario_id", *group_keys[1:]]).agg([
-            pl.col("team").n_unique().alias("tied_teams")
-        ]),
-        on=["scenario_id", *group_keys[1:]], how="left"
-    )
-
-    # For conference seeding (4 teams), use opponents played by at least 2 teams
-    # For wildcard seeding (more teams), use opponents played by all teams
-    min_teams_played = pl.when(pl.col("tied_teams") == 4).then(2).otherwise(pl.col("tied_teams"))
-
-    common = team_opps.join(
-        counts.filter(pl.col("teams_played") >= min_teams_played).select(["scenario_id", *group_keys[1:], "opponent"]),
-        on=["scenario_id", *group_keys[1:], "opponent"], how="inner",
-    ).group_by(["scenario_id", *group_keys[1:], "team"]).agg([
-        pl.sum("won").alias("common_wins"),
-        pl.count().alias("common_games"),
-    ]).with_columns([
-        (pl.col("common_wins") / (pl.col("common_games") + 1e-10)).alias("common_pct"),
-    ])
-
-    return common
-
-
-def _sov_metrics(candidates: pl.DataFrame, long_games: pl.DataFrame, team_records: pl.DataFrame, group_keys: List[str]) -> pl.DataFrame:
-    wins_only = long_games.filter(pl.col("won") == 1).select([
-        "scenario_id", pl.col("team").alias("winner"), pl.col("opponent").alias("defeated_team")
-    ])
-    cand_wins = candidates.select(["scenario_id", *group_keys[1:], pl.col("team").alias("winner")]).join(
-        wins_only, on=["scenario_id", "winner"], how="inner",
-    )
-    opp_pct = team_records.with_columns([
-        (pl.col("wins") / pl.col("games")).alias("opp_pct")
-    ]).select(["scenario_id", pl.col("team").alias("defeated_team"), "opp_pct"]) 
-    sov = cand_wins.join(opp_pct, on=["scenario_id", "defeated_team"], how="left").group_by([
-        "scenario_id", *group_keys[1:], "winner"
-    ]).agg([
-        pl.mean("opp_pct").alias("avg_defeated_pct"),
-        pl.count().alias("victories_count"),
-    ]).rename({"winner": "team"})
-    return sov
-
-
-def _sos_metrics(candidates: pl.DataFrame, long_games: pl.DataFrame, team_records: pl.DataFrame, group_keys: List[str]) -> pl.DataFrame:
-    opp_pct = team_records.with_columns([
-        (pl.col("wins") / pl.col("games")).alias("opp_pct")
-    ]).select(["scenario_id", pl.col("team").alias("opponent"), "opp_pct"]) 
-    cand_games = candidates.join(long_games, on=["scenario_id", "team"], how="inner")
-    sos = cand_games.join(opp_pct, on=["scenario_id", "opponent"], how="left").group_by([
-        "scenario_id", *group_keys[1:], "team"
-    ]).agg([
-        pl.mean("opp_pct").alias("strength_of_schedule"),
-    ])
-    return sos
-
-
-def _apply_rank(df: pl.DataFrame, group_keys: List[str], criteria: List[pl.Expr], last_key: pl.Expr, rank_col: str) -> pl.DataFrame:
-    return df.with_columns([
-        pl.struct([*criteria, last_key]).rank(method="ordinal", descending=True).over(group_keys).alias(rank_col)
-    ])
-
-
-def _determine_actual_tiebreaker(df: pl.DataFrame, group_keys: List[str], criteria: List[pl.Expr], tiebreaker_names: List[str], rank_col: str, tiebreaker_col: str) -> pl.DataFrame:
+    g, w2: (S, n, T) games / half-wins of each group team against every team.
+    Common = played by >= 2 group teams when the group has 4 teams, otherwise
+    by every group team. Returns common_pct, nan where there are no such games.
     """
-    After ranking, determine which tiebreaker actually differentiated teams.
+    n = g.shape[1]
+    threshold = 2 if n == 4 else n
+    common = (np.count_nonzero(g, axis=1) >= threshold)[:, None, :]
+    cg = (g * common).sum(-1)
+    cw = (w2 * common).sum(-1) * 0.5
+    with np.errstate(invalid="ignore"):
+        return np.where(cg > 0, cw / (cg + 1e-10), np.nan)
 
-    For teams with unique wins, use "wins".
-    For teams with tied wins, check which criterion first shows differentiation
-    within that wins-group.
 
-    Args:
-        df: DataFrame with ranks already applied
-        group_keys: Columns to group by for ranking
-        criteria: List of ranking criteria expressions (in priority order)
-        tiebreaker_names: Names corresponding to each criterion
-        rank_col: Column name for the rank
-        tiebreaker_col: Column name for the tiebreaker used
+def _rank(keys):
+    """Ordinal descending rank (1 = best) over lexicographic keys within each row group.
 
-    Returns:
-        DataFrame with tiebreaker_used column added
+    keys: list of (S, n) arrays, highest priority first; the last key must be
+    unique within a group (team name order).
     """
-    # First, evaluate all criteria expressions to create columns we can work with
-    df_with_criteria = df
-    criterion_cols = []
-    for i, criterion in enumerate(criteria):
-        col_name = f"criterion_{i}"
-        df_with_criteria = df_with_criteria.with_columns([
-            criterion.alias(col_name)
-        ])
-        criterion_cols.append(col_name)
-
-    # Calculate wins count per group
-    wins_counts = df.group_by(group_keys + ["wins"]).agg(pl.len().alias("wins_count"))
-    df_with_counts = df_with_criteria.join(wins_counts, on=group_keys + ["wins"], how="left").with_columns([
-        (pl.col("wins_count") == 1).alias("has_unique_wins")
-    ])
-
-    # For each wins-group, determine which criterion first differentiates
-    group_stats = df_with_counts.group_by(group_keys + ["wins"]).agg([
-        pl.col("wins_count").first().alias("wins_count"),
-        *[pl.col(c).n_unique().alias(f"{c}_unique") for c in criterion_cols],
-    ])
-
-    # Check if teams in this group are from the same division (for wildcard tiebreaker adjustment)
-    # Only check division for wildcard groups (which have division column), not conference groups
-    if "division" in df.columns:
-        # Get division count for each group
-        division_counts = df.group_by(group_keys + ["wins"]).agg([
-            pl.col("division").n_unique().alias("division_count")
-        ])
-        group_stats = group_stats.join(division_counts, on=group_keys + ["wins"], how="left")
-    else:
-        group_stats = group_stats.with_columns([
-            pl.lit(2).alias("division_count")  # Assume different divisions for conference seeding
-        ])
-
-    # Different divisions: walk every criterion in priority order; only fall back to
-    # 'team name' once all statistical tiebreakers fail to differentiate
-    diff_division_chain = pl.when(pl.col("criterion_1_unique") > 1).then(pl.lit(tiebreaker_names[1]))
-    for i in range(2, len(criteria)):
-        diff_division_chain = diff_division_chain.when(
-            pl.col(f"criterion_{i}_unique") > 1
-        ).then(pl.lit(tiebreaker_names[i]))
-    diff_division_chain = diff_division_chain.otherwise(pl.lit("team name"))
-
-    # Determine tiebreaker for each group by checking criteria in order
-    # For tied wins groups, find which criterion first breaks the tie
-    tiebreaker_mapping = group_stats.with_columns([
-        pl.when(pl.col("wins_count") == 1).then(pl.lit(tiebreaker_names[0]))
-        .otherwise(
-            # Use appropriate tiebreaker order based on division
-            pl.when(pl.col("division_count") == 1).then(
-                # Same division: h2h -> division record -> common games per NFL rules
-                pl.when(pl.col(f"criterion_1_unique") > 1).then(pl.lit(tiebreaker_names[1]))  # h2h differentiates
-                .when(pl.col(f"criterion_2_unique") > 1).then(pl.lit(tiebreaker_names[2]))  # division record differentiates
-                .when(pl.col(f"criterion_3_unique") > 1).then(pl.lit(tiebreaker_names[3]))  # common games differentiates
-                .otherwise(pl.lit(tiebreaker_names[4]))  # conference record (last resort for same division)
-            ).otherwise(
-                diff_division_chain
-            )
-        ).alias("tiebreaker_used")
-    ]).select(group_keys + ["wins", "tiebreaker_used"])
-
-    # Join back and clean up
-    result = df_with_counts.join(
-        tiebreaker_mapping, on=group_keys + ["wins"], how="left"
-    ).drop(["wins_count", "has_unique_wins"] + criterion_cols)
-
-    return result
+    order = np.lexsort([-k for k in reversed(keys)], axis=1)
+    rank = np.empty(order.shape, dtype=np.int64)
+    np.put_along_axis(rank, order, np.arange(1, order.shape[1] + 1)[None, :], 1)
+    return rank
 
 
-def _annotate_tiebreaker(df: pl.DataFrame, group_keys: List[str], rules: List[Tuple[str, pl.Expr]]) -> pl.DataFrame:
-    tb = None
-    for label, cond in rules:
-        expr = pl.when(cond).then(pl.lit(label))
-        tb = expr if tb is None else tb.otherwise(expr)
-    if tb is None:
-        tb = pl.lit("team name")
-    return df.with_columns([tb.otherwise(pl.lit("team name")).alias("tiebreaker_used")])
+def _group_key(eq):
+    """Flat index of the first team of each team's wins-group, for _differs."""
+    S, n = eq.shape[:2]
+    return np.arange(S)[:, None] * n + eq.argmax(-1)
+
+
+def _differs(key, c):
+    """True where criterion c takes more than one value in the team's wins-group.
+
+    A group is mixed exactly when some member differs from its first team.
+    """
+    mixed = np.zeros(c.size, dtype=bool)
+    mixed[key[c != c.ravel()[key]]] = True
+    return mixed[key]
+
+
+def _label(conds_labels, default):
+    """First label whose condition holds (np.select over label codes)."""
+    conds, labels = zip(*conds_labels)
+    return np.select(conds, labels, default).astype(np.int8)
 
 
 def model(dbt, sess):
-    with pl.StringCache():
-        simulator = pl.from_pandas(dbt.ref("nfl_reg_season_simulator").df()).select([
-            "scenario_id", "home_team", "visiting_team", "winning_team"
-        ]).with_columns([
-            pl.col("home_team").cast(pl.Categorical),
-            pl.col("visiting_team").cast(pl.Categorical), 
-            pl.col("winning_team").cast(pl.Categorical),
-        ])
-        
-        teams = pl.from_pandas(dbt.ref("nfl_ratings").df()).select([
-            "team", "conf", "division"
-        ]).with_columns([
-            pl.col("team").cast(pl.Categorical),
-            pl.col("conf").cast(pl.Categorical),
-            pl.col("division").cast(pl.Categorical),
-        ])
+    teams = dbt.ref("nfl_ratings").select("team, conf, division").fetchall()
+    team_names = sorted(t for t, _, _ in teams)
+    T = len(team_names)
+    code = {t: i for i, t in enumerate(team_names)}
+    names_sql = _sql_list(team_names)
 
-        long_games = _build_long_games(simulator)
-        team_records = _team_records(long_games)
-        standings = team_records.join(teams, on="team", how="left")
-        div_records, conf_records = _div_conf_records(long_games, teams)
-        h2h = _h2h_summary(simulator)
+    # team codes follow name order; credit is in half-wins (win 2, tie 1, loss 0)
+    sim = dbt.ref("nfl_reg_season_simulator").select(f"""
+        scenario_id,
+        (list_position({names_sql}, home_team) - 1)::UTINYINT as h,
+        (list_position({names_sql}, visiting_team) - 1)::UTINYINT as v,
+        (case when winning_team is null then 1 when winning_team = home_team then 2 else 0 end)::UTINYINT as h2,
+        (case when winning_team is null then 1 when winning_team = visiting_team then 2 else 0 end)::UTINYINT as v2
+    """).fetchnumpy()
+    # fetchnumpy masks nulls: a null here is a team that is not in nfl_ratings
+    if any(np.ma.is_masked(a) for a in sim.values()):
+        raise ValueError("simulator has a null scenario_id or a team missing from nfl_ratings")
+    sid, h, v = (np.asarray(sim[k]) for k in ("scenario_id", "h", "v"))
 
-        # Division winners (top of each division by ordered criteria)
-        base = standings.join(div_records, on=["scenario_id", "team"], how="left").join(
-            conf_records, on=["scenario_id", "team"], how="left"
-        ).with_columns([
-            (pl.col("div_wins").fill_null(0) / (pl.col("div_wins").fill_null(0) + pl.col("div_losses").fill_null(0) + 1e-10)).alias("div_pct"),
-            (pl.col("conf_wins").fill_null(0) / (pl.col("conf_wins").fill_null(0) + pl.col("conf_losses").fill_null(0) + 1e-10)).alias("conf_pct"),
-        ])
+    # dense scenario index without sorting (ids are a compact integer range)
+    lo = sid.min()
+    offset = sid - lo
+    if offset.max() < 16 * len(sid):
+        present = np.bincount(offset) > 0
+        scenario_ids = np.flatnonzero(present) + lo
+        sidx = (np.cumsum(present) - 1)[offset]
+    else:
+        scenario_ids, sidx = np.unique(sid, return_inverse=True)
+    S = len(scenario_ids)
 
-        # rank inside division: wins, h2h (within tied wins), div, common, conf, sov, sos
-        div_group = ["scenario_id", "conf", "division"]
-        div_h2h = _h2h_metrics(base.select(["scenario_id", "conf", "division", "wins", "team"]), h2h, div_group)
-        div_common = _common_metrics(base.select(["scenario_id", "conf", "division", "team"]).unique(), long_games, ["scenario_id", "conf", "division"])
-        div_sov = _sov_metrics(base.select(["scenario_id", "conf", "division", "team"]).unique(), long_games, team_records, ["scenario_id", "conf", "division"])
-        div_sos = _sos_metrics(base.select(["scenario_id", "conf", "division", "team"]).unique(), long_games, team_records, ["scenario_id", "conf", "division"])
+    # long perspective, same row order as before: all home rows, then all away rows
+    base = sidx * T
+    sh, sv = base + h, base + v
+    st = np.concatenate([sh, sv])  # scenario * T + team
+    so = np.concatenate([sv, sh])  # scenario * T + opponent
+    L_w2 = np.concatenate([np.asarray(sim["h2"]), np.asarray(sim["v2"])])
 
-        div_full = base.join(div_h2h, on=["scenario_id", "conf", "division", "wins", "team"], how="left").join(
-            div_common, on=["scenario_id", "conf", "division", "team"], how="left"
-        ).join(
-            div_sov, on=["scenario_id", "conf", "division", "team"], how="left"
-        ).join(
-            div_sos, on=["scenario_id", "conf", "division", "team"], how="left"
-        )
+    counts = np.bincount(st * 3 + L_w2, minlength=S * T * 3).reshape(S, T, 3)
+    games = counts.sum(-1)
+    true_wins = counts[:, :, 2]
+    ties = counts[:, :, 1]
+    wins = true_wins + 0.5 * ties  # win credit
+    if (games == 0).any():
+        raise ValueError("every team must play at least one game in every scenario")
 
-        div_criteria = [
-            pl.col("wins"),
-            pl.col("h2h_pct").fill_null(0.5),
-            pl.col("div_pct").fill_null(0),
-            pl.when(pl.col("common_games").fill_null(0) >= 0).then(pl.col("common_pct")).otherwise(0.5),
-            pl.col("conf_pct").fill_null(0),
-            pl.col("avg_defeated_pct").fill_null(0.5),
-        ]
-        div_tiebreaker_names = ["wins", "head-to-head", "division record", "common games", "conference record", "strength of victory"]
+    # pairwise half-wins / games in the smallest integer type that cannot
+    # overflow (uint8 for any real schedule): 10 MB each at 10k scenarios
+    pair_dtype = np.min_scalar_type(4 * int(games.max()))
+    sto = st * T + np.concatenate([v, h])
+    W2 = np.zeros(S * T * T, dtype=pair_dtype)
+    np.add.at(W2, sto, L_w2.astype(pair_dtype, copy=False))
+    G = np.zeros(S * T * T, dtype=pair_dtype)
+    np.add.at(G, sto, np.ones(len(sto), dtype=pair_dtype))
+    W2 = W2.reshape(S, T, T)
+    G = G.reshape(S, T, T)
+    del sto
 
-        div_ranked = _apply_rank(
-            div_full,
-            div_group,
-            div_criteria,
-            pl.col("team").cast(pl.String),
-            "div_rank",
-        ).pipe(
-            _determine_actual_tiebreaker,
-            div_group,
-            div_criteria,
-            div_tiebreaker_names,
-            "div_rank",
-            "tiebreaker_used"
-        ).filter(pl.col("div_rank") == 1)
+    t_conf = np.array([None] * T, dtype=object)
+    t_div = np.array([None] * T, dtype=object)
+    for t, c, d in teams:
+        t_conf[code[t]] = c
+        t_div[code[t]] = d
+    # division games match on division name only (as before), conference on conf
+    same_div = t_div[:, None] == t_div[None, :]
+    same_conf = t_conf[:, None] == t_conf[None, :]
+    div_code = np.unique(same_div, axis=0, return_inverse=True)[1].ravel()
 
-        # Division winners seeding (1-4) within conference
-        conf_group = ["scenario_id", "conf"]
-        conf_h2h = _h2h_metrics(div_ranked.select(["scenario_id", "conf", "wins", "team"]), h2h, conf_group)
-        conf_common = _common_metrics(div_ranked.select(["scenario_id", "conf", "team"]).unique(), long_games, ["scenario_id", "conf"])
-        conf_sov = _sov_metrics(div_ranked.select(["scenario_id", "conf", "team"]).unique(), long_games, team_records, ["scenario_id", "conf"])
-        conf_sos = _sos_metrics(div_ranked.select(["scenario_id", "conf", "team"]).unique(), long_games, team_records, ["scenario_id", "conf"])
+    def _pct(mask):
+        mask = mask.astype(np.uint32)
+        w = np.einsum("sto,to->st", W2, mask) * 0.5
+        n = np.einsum("sto,to->st", G, mask)
+        losses = n - w
+        return w / (w + losses + 1e-10)
 
-        conf_full = div_ranked.join(conf_h2h, on=["scenario_id", "conf", "wins", "team"], how="left").join(
-            conf_common, on=["scenario_id", "conf", "team"], how="left"
-        ).join(
-            conf_sov, on=["scenario_id", "conf", "team"], how="left"
-        ).join(
-            conf_sos, on=["scenario_id", "conf", "team"], how="left"
-        )
+    div_pct = _pct(same_div)
+    conf_pct = _pct(same_conf)
 
-        conf_criteria = [
-            pl.col("wins"),
-            pl.when(pl.col("h2h_games").fill_null(0) > 0).then(pl.col("h2h_pct")).otherwise(0.5),
-            # Division winners from different divisions: common games -> conference record -> SOV -> SOS (swapped for this simulation)
-            pl.when(pl.col("common_games").fill_null(0) >= 0).then(pl.col("common_pct")).otherwise(0.5),
-            pl.col("conf_pct").fill_null(0),
-            pl.col("avg_defeated_pct").fill_null(0.5),
-            pl.col("strength_of_schedule").fill_null(0.5),
-        ]
-        conf_tiebreaker_names = ["wins", "head-to-head", "common games", "conference record", "strength of victory", "strength of schedule"]
+    # sequential sums in row order; adding 0.0 for a non-win leaves a sum unchanged
+    opp_pct = (wins / games).ravel()[so]
+    sos = np.bincount(st, weights=opp_pct, minlength=S * T).reshape(S, T) / games
+    sov = np.bincount(st, weights=np.where(L_w2 == 2, opp_pct, 0.0), minlength=S * T).reshape(S, T)
+    with np.errstate(invalid="ignore"):
+        sov = np.where(true_wins > 0, sov / true_wins, 0.5)
+    del st, so, L_w2, opp_pct
 
-        conf_seeded = _apply_rank(
-            conf_full,
-            conf_group,
-            conf_criteria,
-            pl.col("team").cast(pl.String),
-            "rank",
-        ).pipe(
-            _determine_actual_tiebreaker,
-            conf_group,
-            conf_criteria,
-            conf_tiebreaker_names,
-            "rank",
-            "tiebreaker_used"
-        ).with_columns([
-            pl.col("conf").alias("conference")
-        ])
+    name_rank = np.arange(T, dtype=float)  # codes are already in name order
+    srow = np.arange(S)[:, None]
 
-        # Tiebreakers are now determined by _determine_actual_tiebreaker above
-        conf_tb = conf_seeded
+    # conferences in first-appearance order (the old categorical sort order)
+    conferences = list(dict.fromkeys(c for _, c, _ in teams))
 
-        # Wildcards (best non-division winners)
-        non_div = standings.join(div_ranked.select(["scenario_id", "team"]), on=["scenario_id", "team"], how="anti")
-        wc_base = non_div.join(div_records, on=["scenario_id", "team"], how="left").join(
-            conf_records, on=["scenario_id", "team"], how="left"
-        ).with_columns([
-            (pl.col("div_wins").fill_null(0) / (pl.col("div_wins").fill_null(0) + pl.col("div_losses").fill_null(0) + 1e-10)).alias("div_pct"),
-            (pl.col("conf_wins").fill_null(0) / (pl.col("conf_wins").fill_null(0) + pl.col("conf_losses").fill_null(0) + 1e-10)).alias("conf_pct"),
-        ])
+    blocks = []  # per conference: (team, rank, label), each (S, conference size)
+    for conf in conferences:
+        out_team, out_rank, out_label = [], [], []
+        conf_teams = np.array([i for i in range(T) if t_conf[i] == conf])
+        divisions = list(dict.fromkeys(t_div[conf_teams]))
 
-        wc_group = ["scenario_id", "conf"]
-        wc_h2h = _h2h_metrics(wc_base.select(["scenario_id", "conf", "wins", "team"]), h2h, wc_group)
-        wc_common = _common_metrics(wc_base.select(["scenario_id", "conf", "team"]).unique(), long_games, wc_group)
-        wc_sov = _sov_metrics(wc_base.select(["scenario_id", "conf", "team"]).unique(), long_games, team_records, wc_group)
-        wc_sos = _sos_metrics(wc_base.select(["scenario_id", "conf", "team"]).unique(), long_games, team_records, wc_group)
+        # ---- division winners: wins, h2h, div, common, conf, sov ----
+        winners, winner_labels, winner_h2h, winner_common = [], [], [], []
+        for div in divisions:
+            members = np.array([i for i in conf_teams if t_div[i] == div])
+            n = len(members)
+            wins_m = wins[:, members]
+            eq = wins_m[:, :, None] == wins_m[:, None, :]
+            hw, hg, has = _h2h(W2[:, members[:, None], members[None, :]], eq)
+            h2h_c = np.where(has, hw / (hg + 1e-10), 0.5)
+            cpct = _common(G[:, members], W2[:, members])
+            common_c = np.where(np.isnan(cpct), NULL, cpct)
+            crit = [wins_m, h2h_c, div_pct[:, members], common_c, conf_pct[:, members], sov[:, members]]
+            rank = _rank(crit + [np.broadcast_to(name_rank[members], (S, n))])
 
-        wc_full = wc_base.join(wc_h2h, on=["scenario_id", "conf", "wins", "team"], how="left").join(
-            wc_common, on=["scenario_id", "conf", "team"], how="left"
-        ).join(
-            wc_sov, on=["scenario_id", "conf", "team"], how="left"
-        ).join(
-            wc_sos, on=["scenario_id", "conf", "team"], how="left"
-        )
+            key = _group_key(eq)
+            label = _label([
+                (eq.sum(-1) == 1, WINS),
+                (_differs(key, crit[1]), H2H),
+                (_differs(key, crit[2]), DIV_RECORD),
+                (_differs(key, crit[3]), COMMON),
+            ], CONF_RECORD)
+            first = np.argmax(rank == 1, axis=1)
+            pick = (np.arange(S), first)
+            winners.append(members[first])
+            winner_labels.append(label[pick])
+            # division-stage h2h / common values, as the seeding criteria see them
+            winner_h2h.append(np.where(has & (hg > 0), hw / (hg + 1e-10), 0.5)[pick])
+            winner_common.append(common_c[pick])
+        winners = np.stack(winners, axis=1)  # (S, n_div)
 
-        wc_criteria = [
-            pl.col("wins"),
-            pl.when(pl.col("h2h_games").fill_null(0) > 0).then(pl.col("h2h_pct")).otherwise(0.5),
-            pl.col("div_pct").fill_null(0),  # division record (for same-division teams)
-            pl.col("common_pct").fill_null(0.5),  # Always use common_pct for tiebreaking
-            pl.col("conf_pct").fill_null(0),
-            pl.col("avg_defeated_pct").fill_null(0.5),
-            pl.col("strength_of_schedule").fill_null(0.5),  # SOS follows SOV per NFL wildcard rules
-        ]
-        wc_tiebreaker_names = ["wins", "head-to-head", "division record", "common games", "conference record", "strength of victory", "strength of schedule"]
+        # ---- seed division winners: wins, h2h, common, conf, sov, sos ----
+        # Kept from the previous implementation: its joins of the seeding-stage
+        # h2h / common metrics (and tiebreaker label) onto the division-winner
+        # rows collided with the division-stage columns of the same name, so
+        # the seeding ranks on the division-stage h2h and common games values
+        # and reports the division-stage tiebreaker for seeds 1-4.
+        m = winners
+        n = m.shape[1]
+        crit = [wins[srow, m], np.stack(winner_h2h, axis=1), np.stack(winner_common, axis=1),
+                conf_pct[srow, m], sov[srow, m], sos[srow, m]]
+        seed_rank = _rank(crit + [name_rank[m]])
+        out_team.append(m)
+        out_rank.append(seed_rank)
+        out_label.append(np.stack(winner_labels, axis=1))
 
-        wc_ranked = _apply_rank(
-            wc_full,
-            wc_group,
-            wc_criteria,
-            pl.col("team").cast(pl.String),
-            "wildcard_rank",
-        ).pipe(
-            _determine_actual_tiebreaker,
-            wc_group,
-            wc_criteria,
-            wc_tiebreaker_names,
-            "wildcard_rank",
-            "tiebreaker_used"
-        ).filter(pl.col("wildcard_rank") <= 3).with_columns([
-            (pl.col("wildcard_rank") + 4).alias("rank"),
-            pl.col("conf").alias("conference"),
-        ])
+        # ---- wildcards: wins, h2h, div, common, conf, sov, sos ----
+        is_winner = (conf_teams[None, :, None] == winners[:, None, :]).any(-1)
+        n_wc = len(conf_teams) - len(divisions)
+        m = conf_teams[np.argsort(is_winner, axis=1, kind="stable")[:, :n_wc]]
+        wins_m = wins[srow, m]
+        eq = wins_m[:, :, None] == wins_m[:, None, :]
+        hw, hg, has = _h2h(W2[srow[:, :, None], m[:, :, None], m[:, None, :]], eq)
+        h2h_c = np.where(has & (hg > 0), hw / (hg + 1e-10), 0.5)
+        cpct = _common(G[srow, m], W2[srow, m])
+        crit = [wins_m, h2h_c, div_pct[srow, m], np.where(np.isnan(cpct), 0.5, cpct),
+                conf_pct[srow, m], sov[srow, m], sos[srow, m]]
+        wc_rank = _rank(crit + [name_rank[m]])
 
-        # Tiebreakers are now determined by _determine_actual_tiebreaker above
-        wc_tb = wc_ranked
+        key = _group_key(eq)
+        same_division = ~_differs(key, div_code[m])
+        differs = [_differs(key, c) for c in crit]
+        # all tied teams in one division: h2h, division, common, else conference
+        # record; otherwise walk every criterion, falling back to team name
+        same_div_label = _label([
+            (differs[1], H2H), (differs[2], DIV_RECORD), (differs[3], COMMON),
+        ], CONF_RECORD)
+        diff_div_label = _label([
+            (differs[1], H2H), (differs[2], DIV_RECORD), (differs[3], COMMON),
+            (differs[4], CONF_RECORD), (differs[5], SOV), (differs[6], SOS),
+        ], TEAM_NAME)
+        wc_label = np.where(eq.sum(-1) == 1, WINS,
+                            np.where(same_division, same_div_label, diff_div_label))
 
-        # Non-playoff teams (ordered remainder)
-        playoff_teams = pl.concat([
-            conf_tb.select(["scenario_id", "team"]),
-            wc_tb.select(["scenario_id", "team"]),
-        ])
-        
-        non_playoff = standings.join(
-            playoff_teams, on=["scenario_id", "team"], how="anti"
-        ).with_columns([
-            pl.col("wins").rank(method="ordinal", descending=True).over(["scenario_id", "conf"]).alias("remaining_rank")
-        ]).with_columns([
-            (pl.col("remaining_rank") + 7).alias("rank"),
-            pl.col("conf").alias("conference"), 
-        ]).join(
-            standings.group_by(["scenario_id", "conf"]).agg(pl.col("wins").n_unique().alias("wins_nunique")),
-            on=["scenario_id", "conf"], how="left"
-        ).with_columns([
-            pl.when(pl.col("wins_nunique") > 1)
-            .then(pl.lit("wins"))
-            .otherwise(pl.lit("team name")).alias("tiebreaker_used")
-        ])
+        top = wc_rank <= 3
+        # exactly 3 per scenario; boolean indexing keeps row-major order
+        out_team.append(m[top].reshape(S, 3))
+        out_rank.append((wc_rank[top] + n).reshape(S, 3))
+        out_label.append(wc_label[top].reshape(S, 3))
 
-        # ranking used win credit; report actual wins (a tie is not a win) plus ties
-        out_cols = ["scenario_id", "team", "conference", pl.col("true_wins").alias("wins"), "ties", "rank", "tiebreaker_used"]
-        final = pl.concat([
-            conf_tb.select(out_cols),
-            wc_tb.select(out_cols),
-            non_playoff.select(out_cols),
-        ]).sort(["scenario_id", "conference", "rank"]).with_columns([
-            pl.col("team").cast(pl.String),
-            pl.col("conference").cast(pl.String),
-            pl.col("tiebreaker_used").cast(pl.String),
-        ])
-    
-    return final.to_pandas()
+        # ---- everyone else: by win credit only ----
+        # (ordering among equal win credit was arbitrary before; here it is by name)
+        rest = m[~top].reshape(S, n_wc - 3)
+        rest_wins = wins[srow, rest]
+        k = rest.shape[1]
+        rest_rank = _rank([rest_wins, -name_rank[rest]])
+        conf_wins = wins[:, conf_teams]
+        multi = (conf_wins != conf_wins[:, :1]).any(1)
+        out_team.append(rest)
+        out_rank.append(rest_rank + n + 3)
+        out_label.append(np.broadcast_to(np.where(multi, WINS, TEAM_NAME)[:, None], (S, k)))
+
+        team = np.concatenate(out_team, axis=1)
+        rank = np.concatenate(out_rank, axis=1)
+        label = np.concatenate(out_label, axis=1)
+        order = np.argsort(rank, axis=1)
+        blocks.append((conf, *(np.take_along_axis(a, order, 1) for a in (team, rank, label))))
+
+    # assemble: per scenario, conferences in order, ranks ascending
+    team = np.concatenate([b[1] for b in blocks], axis=1)
+    rank = np.concatenate([b[2] for b in blocks], axis=1)
+    label = np.concatenate([b[3] for b in blocks], axis=1)
+    conf_idx = np.concatenate([np.full(b[1].shape[1], i) for i, b in enumerate(blocks)])
+    conf_idx = np.broadcast_to(conf_idx, team.shape)
+
+    # decode in DuckDB: gather strings from constant lists, keeping row order
+    sess.register("__nfl_tiebreakers_codes", {
+        "scenario_id": np.repeat(scenario_ids, team.shape[1]).astype(np.int64),
+        "team": team.ravel().astype(np.uint8),
+        "conference": conf_idx.ravel().astype(np.uint8),
+        "wins": true_wins[srow, team].ravel().astype(np.uint32),
+        "ties": ties[srow, team].ravel().astype(np.uint32),
+        "rank": rank.ravel().astype(np.uint32),
+        "tiebreaker_used": label.ravel().astype(np.uint8),
+    })
+    return sess.sql(f"""
+        select
+            scenario_id,
+            {names_sql}[team + 1] as team,
+            {_sql_list([b[0] for b in blocks])}[conference + 1] as conference,
+            wins,
+            ties,
+            rank,
+            {_sql_list(LABELS)}[tiebreaker_used + 1] as tiebreaker_used
+        from __nfl_tiebreakers_codes
+    """)
