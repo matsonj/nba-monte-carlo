@@ -1,7 +1,7 @@
 with season_start AS (
 -- the pre-season starting point is plotted the day before the first game played,
 -- falling back to today before the season starts
-SELECT COALESCE(MIN(game_date) - 1, current_date) AS start_date
+SELECT COALESCE(MIN(game_date)::date - 1, current_date) AS start_date
 FROM src_nba_results_log
 ),
 cte_games AS (
